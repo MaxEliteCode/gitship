@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::Parser;
 use std::process::Command;
 
@@ -27,6 +27,14 @@ struct Args {
     /// Create the GitHub repo as public (default: private)
     #[arg(long)]
     public: bool,
+
+    /// Create and push a git tag
+    #[arg(long)]
+    tag: Option<String>,
+
+    /// Create a GitHub release for --tag
+    #[arg(long)]
+    release: bool,
 }
 
 fn cmd_output(cmd: &str, args: &[&str]) -> Result<String> {
@@ -58,8 +66,124 @@ fn git_mut(args: &[&str], dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+fn validate_tag(tag: &str) -> Result<()> {
+    let valid = Command::new("git")
+        .args(["check-ref-format", &format!("refs/tags/{tag}")])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if valid {
+        Ok(())
+    } else {
+        bail!("invalid tag '{tag}'")
+    }
+}
+
+fn tag_exists(tag: &str) -> bool {
+    cmd_status(
+        "git",
+        &["rev-parse", "--verify", &format!("refs/tags/{tag}")],
+    )
+}
+
+fn remote_tag_exists(remote: &str, tag: &str) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["ls-remote", "--tags", remote])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let needle = format!("refs/tags/{tag}");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|line| line.split_whitespace().nth(1) == Some(needle.as_str()))
+}
+
+fn create_release(tag: &str, dry_run: bool) -> Result<()> {
+    if dry_run {
+        println!("$ gh release create {tag} --title \"{tag}\" --notes \"\" --verify-tag");
+        return Ok(());
+    }
+    let out = cmd_output(
+        "gh",
+        &[
+            "release",
+            "create",
+            tag,
+            "--title",
+            tag,
+            "--notes",
+            "",
+            "--verify-tag",
+        ],
+    )?;
+    if !out.is_empty() {
+        println!("{out}");
+    }
+    Ok(())
+}
+
+fn handle_tag_release(args: &Args, dry_run: bool) -> Result<()> {
+    let Some(tag) = args.tag.as_deref() else {
+        return Ok(());
+    };
+    validate_tag(tag)?;
+    if tag_exists(tag) {
+        bail!("tag '{tag}' already exists");
+    }
+    if !dry_run && remote_tag_exists("origin", tag) {
+        bail!("tag '{tag}' already exists on origin");
+    }
+    git_mut(&["tag", tag], dry_run)?;
+    if !dry_run {
+        println!("tagged {tag}");
+    }
+    git_mut(&["push", "origin", tag], dry_run)?;
+    if !dry_run {
+        println!("pushed tag {tag}");
+    }
+    if args.release {
+        create_release(tag, dry_run)?;
+    }
+    Ok(())
+}
+
+fn open_pr(args: &Args, branch: &str, message: &str, dry_run: bool) -> Result<()> {
+    if args.no_pr {
+        return Ok(());
+    }
+    let base = default_branch();
+    if branch == base {
+        if dry_run {
+            println!("# on default branch '{base}' — PR would be skipped");
+        } else {
+            println!("on default branch '{base}' — skipping PR (commit pushed directly)");
+        }
+        return Ok(());
+    }
+    if dry_run {
+        println!("$ gh pr create --base {base} --head {branch} --title \"{message}\" --body \"\"");
+        return Ok(());
+    }
+    let out = cmd_output(
+        "gh",
+        &[
+            "pr", "create", "--base", &base, "--head", branch, "--title", message, "--body", "",
+        ],
+    )?;
+    if !out.is_empty() {
+        println!("{out}");
+    }
+    Ok(())
+}
+
 fn cmd_status(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd).args(args).output().is_ok_and(|o| o.status.success())
+    Command::new(cmd)
+        .args(args)
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 fn current_branch() -> Result<String> {
@@ -80,12 +204,12 @@ fn default_branch() -> String {
     let out = Command::new("git")
         .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if let Some(b) = s.strip_prefix("origin/") {
-                return b.to_string();
-            }
+    if let Ok(o) = out
+        && o.status.success()
+    {
+        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+        if let Some(b) = s.strip_prefix("origin/") {
+            return b.to_string();
         }
     }
     for b in ["main", "master"] {
@@ -98,6 +222,10 @@ fn default_branch() -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.release && args.tag.is_none() {
+        bail!("--release requires --tag");
+    }
+    let wants_tag = args.tag.is_some();
 
     let fresh_init = !cmd_status("git", &["rev-parse"]);
     if fresh_init {
@@ -111,21 +239,22 @@ fn main() -> Result<()> {
     let pretend_repo = fresh_init && args.dry_run;
     let has_head = !pretend_repo && cmd_status("git", &["rev-parse", "--verify", "HEAD"]);
 
-    // Resolve commit message
-    let message = match (args.message, args.reuse_msg) {
-        (Some(m), _) => m,
-        (None, true) if has_head => git(&["log", "-1", "--pretty=%s"])?,
-        (None, true) => "initial commit".to_string(),
-        (None, false) if !has_head => "initial commit".to_string(),
-        (None, false) => bail!("provide a commit message or use --reuse-msg"),
-    };
-
     let dirty = if pretend_repo { true } else { has_changes()? };
     let will_create_repo = args.name.is_some() && !remote_exists("origin");
-    if !dirty && !will_create_repo {
+    if !dirty && !will_create_repo && !wants_tag {
         println!("nothing to commit");
         return Ok(());
     }
+
+    // Resolve commit message
+    let message = match (args.message.as_ref(), args.reuse_msg) {
+        (Some(m), _) => m.clone(),
+        (None, true) if has_head => git(&["log", "-1", "--pretty=%s"])?,
+        (None, true) => "initial commit".to_string(),
+        (None, false) if !has_head => "initial commit".to_string(),
+        (None, false) if !dirty => String::new(),
+        (None, false) => bail!("provide a commit message or use --reuse-msg"),
+    };
 
     git_mut(&["add", "-A"], args.dry_run)?;
 
@@ -149,22 +278,32 @@ fn main() -> Result<()> {
             let vis = if args.public { "--public" } else { "--private" };
             if args.dry_run {
                 println!("$ gh repo create {name} {vis} --source=. --remote=origin --push");
+                handle_tag_release(&args, args.dry_run)?;
                 return Ok(());
             }
             let out = cmd_output(
                 "gh",
-                &["repo", "create", name, vis, "--source=.", "--remote=origin", "--push"],
+                &[
+                    "repo",
+                    "create",
+                    name,
+                    vis,
+                    "--source=.",
+                    "--remote=origin",
+                    "--push",
+                ],
             )?;
             if !out.is_empty() {
                 println!("{out}");
             }
             println!("created GitHub repo '{name}' and pushed");
+            handle_tag_release(&args, args.dry_run)?;
             return Ok(());
         }
         println!("origin remote already exists — using it");
     }
 
-    if !dirty {
+    if !dirty && !wants_tag {
         println!("nothing to commit");
         return Ok(());
     }
@@ -184,36 +323,10 @@ fn main() -> Result<()> {
         println!("pushed {branch} to origin");
     }
 
-    // PR
-    if args.no_pr {
-        return Ok(());
+    if dirty {
+        open_pr(&args, &branch, &message, args.dry_run)?;
     }
-    let base = default_branch();
-    if branch == base {
-        if args.dry_run {
-            println!("# on default branch '{base}' — PR would be skipped");
-        } else {
-            println!("on default branch '{base}' — skipping PR (commit pushed directly)");
-        }
-        return Ok(());
-    }
-    if args.dry_run {
-        println!("$ gh pr create --base {base} --head {branch} --title \"{message}\" --body \"\"");
-        return Ok(());
-    }
-    let out = cmd_output(
-        "gh",
-        &[
-            "pr", "create",
-            "--base", &base,
-            "--head", &branch,
-            "--title", &message,
-            "--body", "",
-        ],
-    )?;
-    if !out.is_empty() {
-        println!("{out}");
-    }
+    handle_tag_release(&args, args.dry_run)?;
 
     Ok(())
 }
